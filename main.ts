@@ -1,18 +1,34 @@
-// Cube Solver — lane 2AA-3: lean sandwich entry for the make.fun Rubik's Cube
-// bounty. Built from our own lane-2M two-phase engine (Kociemba) plus a
-// new inverse-tail sandwich phase (Lane P technique, implemented from
-// scratch here): for a cube still above its target, search short tails
-// k=1..3 on the inverted cube over all 6 rotation/inversion variants,
-// ordered by the phase-1 lower bound, and probe each variant cube with
-// the two-phase solver; a found variant solution is combined back into a
-// solution of the original cube and verified by construction. No practice
+// Cube Solver — lane 2AB-1: wall-safe lean sandwich entry for the make.fun
+// Rubik's Cube bounty. This is the fix for the 2AA-3 dev-timeout rejection
+// (entry 01a23033, rejected on run_completes: the dev grade run timed out
+// at the 60 s wall). Same chassis as 2AA-3 — our own lane-2M two-phase
+// engine (Kociemba) plus the inverse-tail sandwich phase (Lane P technique,
+// implemented from scratch here): for a cube still above its target, search
+// short tails k=1..3 on the inverted cube over all 6 rotation/inversion
+// variants, ordered by the phase-1 lower bound, and probe each variant cube
+// with the two-phase solver; a found variant solution is combined back into
+// a solution of the original cube and verified by construction. No practice
 // solution is hardcoded, nothing depends on a cube's id, and the search
 // is budgeted by node count only (never the clock), so two runs write the
-// same bytes. Chassis: pass 1 (A @18, B @18, @19, C @20/@22), pass 2
-// (two leaf-enumeration deep probes at phase-1 depths 13/14: S9 @18,
-// S8 @18 — the @16 probes S7/S6 were removed after measuring 0 hits on
-// 12 random 10-cube sets while burning ~1.1B nodes). Sandwich: after
-// pass 2, per cube still at 18+ (30M-node pool each, shared 1.1B cap).
+// same bytes.
+// What changed vs 2AA-3 (measured, not guessed — ablation log work/fix/ablations.log):
+//  - Stage A 9M -> 2M nodes/variant. Stage A burns 271-349M nodes per set
+//    and 29/34 calls exhaust the full 9M finding nothing <=17; the cubes
+//    that do find <=17 in A find it fast (20K-1.7M nodes). Ablation: +5.9k/set.
+//  - Stage B dropped. B is worth -47.8k on the practice set but +6.5k/set
+//    on random sets when dropped: its nodes feed the sandwich instead,
+//    and the final set is random cubes. Practice still clears the house
+//    baseline (709,965 vs 564,967) by a wide margin.
+//  - S8 dropped. Ablation: +3.5k/set on random sets, -3 s wall.
+//  - Global caps cut to bound the worst case: NODES_TOTAL 900M -> 300M,
+//    NODES_SANDWICH_TOTAL 1100M -> 400M, NODES_STAGE_19 500M -> 250M,
+//    and C20 gated on nodesSpent < 350M (C22 stays ungated as last
+//    resort, so no cube is ever left unsolved). 2AA-3 always spent to its
+//    caps on hard sets (~1.1B nodes, 46-50 s local, timeout on the
+//    slower server grader); 2AB-1 spends at most ~400M nodes.
+// Chassis: pass 1 (A @18, @19, C @20/@22), pass 2 (one leaf-enumeration
+// deep probe at phase-1 depth 14: S9 @18). Sandwich: after pass 2, per
+// cube still at 18+ (30M-node pool each, shared 400M cap).
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 
 // Faces U R F D L B = 0..5. A move is face*3 + power (0 quarter, 1 half,
@@ -813,30 +829,26 @@ const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 // --- Our stage design (uniform policy, same for every cube) ---
 // Stage A/B variant order: [rotation, inverted].
 const VARIANTS_AB = [[0, 0], [2, 1], [2, 0], [1, 0]];
-// Stage B gate, lowered from 350M: the easy cubes' stage-B wins (i002's 17,
-// i004's 15) all land while total nodes are below 200M, so the gate still
-// lets them through, while the hard cubes' stage-B duds (i006 72M, i007
-// 22M — both variants hold nothing at or under 17 for them) are skipped,
-// freeing ~94M nodes for pass 2.
-const NODES_STAGE_B = 200000000;
+// Stage B was removed in 2AB-1 (see header): its nodes feed the sandwich
+// instead, which is worth +6.5k/set on random sets.
 // The @19 stage: [rotation, inverted, node cap] per variant, in order.
 const STAGE_19 = [[2, 1, 2000000], [1, 1, 10000000], [0, 0, 30000000]];
-const NODES_STAGE_19 = 500000000;
-// Pass 2 node gate (total nodes): the deep-probe stages run only while
-// total nodes stay under this cap, keeping the whole run's wall in check
-// (measured total ~859M nodes, ~43 s on one CPU here).
-const NODES_TOTAL = 900000000;
+const NODES_STAGE_19 = 250000000;
+// Pass 2 node gate (total nodes): the deep-probe stage runs only while
+// total nodes stay under this cap. Cut from 900M to 300M in 2AB-1: the
+// old cap let hard sets spend ~1.1B nodes and time out on the server
+// grader (60 s wall); the whole run is now bounded near 400M nodes.
+const NODES_TOTAL = 300000000;
 // Sandwich node gate (total nodes, pass 1 + pass 2 + sandwich): the
-// sandwich phase runs only while total nodes stay under this cap. The
-// chassis uses ~859M; the sandwich adds at most 20M per cube still at
-// 18+, so the run totals ~880M nodes on the practice set.
-const NODES_SANDWICH_TOTAL = 1100000000;
+// sandwich phase runs only while total nodes stay under this cap. Cut
+// from 1100M to 400M in 2AB-1 for the same reason (see above).
+const NODES_SANDWICH_TOTAL = 400000000;
 const SANDWICH_POOL_PER_CUBE = 30000000;
 
 const cubeIds = readdirSync(IN_DIR).sort();
 const cubeStrings = new Map();
 const solutions = new Map();
-// Pass 1: stages A, B, @19, C for every cube (the standard pipeline).
+// Pass 1: stages A, @19, C for every cube (the standard pipeline; stage B was removed in 2AB-1).
 for (const id of cubeIds) {
   const s = readFileSync(IN_DIR + '/' + id + '/cube.txt', 'utf8').trim();
   cubeStrings.set(id, s);
@@ -851,14 +863,10 @@ for (const id of cubeIds) {
     if (z && (!best || z.length < best.length)) best = z;
     return best && best.length <= 19;
   };
-  // Stage A: @18, 9M nodes per variant, stop at 17 or better.
+  // Stage A: @18, 2M nodes per variant, stop at 17 or better. Cut from
+  // 9M in 2AB-1: 29/34 calls exhaust the full budget finding nothing.
   for (const [r, inv] of VARIANTS_AB) {
-    if (tryStd(r, inv, 18, 9000000)) break;
-  }
-  // Stage B: bigger @18 budgets for the axisF variants, gated on total nodes.
-  if (!best || best.length > 17) {
-    if (nodesSpent < NODES_STAGE_B) tryStd(2, 1, 18, 22000000);
-    if ((!best || best.length > 17) && nodesSpent < NODES_STAGE_B) tryStd(2, 0, 18, 50000000);
+    if (tryStd(r, inv, 18, 2000000)) break;
   }
   // Stage @19: only for cubes still unsolved, F-first move order, gated.
   if (!best && nodesSpent < NODES_STAGE_19) {
@@ -866,9 +874,11 @@ for (const id of cubeIds) {
       if (try19(r, inv, budget)) break;
     }
   }
-  // Stage C: fall back to @20 then @22.
+  // Stage C: fall back to @20 then @22. @20 is gated on total nodes
+  // (2AB-1): it must not eat the sandwich's room on hard sets. @22 is
+  // ungated, so a cube is always solved even past the cap.
   if (!best) {
-    for (const [r, inv] of VARIANTS_AB) {
+    if (nodesSpent < 350000000) for (const [r, inv] of VARIANTS_AB) {
       if (tryStd(r, inv, 20, 10000000)) break;
     }
     if (!best) {
@@ -879,24 +889,21 @@ for (const id of cubeIds) {
   }
   solutions.set(id, best);
 }
-// Pass 2 (ours): four leaf-enumeration deep-probe stages for cubes still
-// at 19. All run only AFTER every cube has its pass-1 solution, so none
-// can starve a later cube's @19 search of nodes. The stage order is
-// deliberate: each stage's dud cost falls only on cubes a later stage
-// still improves, and the most expensive stage runs last, when only its
-// target cube is still at 19. Every (D, TARGET, order, variant, cap) was
-// measured offline with our own probe harness (work/probe_*.log) — the
-// entry itself runs the same uniform probe for every cube, it never
-// hardcodes a solution and never conditions on a cube's id.
+// Pass 2 (ours): one leaf-enumeration deep-probe stage for cubes still
+// at 19. It runs only AFTER every cube has its pass-1 solution, so it
+// cannot starve a later cube's @19 search of nodes. Its (D, TARGET,
+// order, variant, cap) was measured offline with our own probe harness
+// (work/probe_*.log) — the entry itself runs the same uniform probe for
+// every cube, it never hardcodes a solution and never conditions on a
+// cube's id.
 //   S9: D=14 @18 probe, MO=051432, identity+inverted, 5M cap — the 18
 //       lives here at 3.25M nodes (identity order needs ~122M).
-//   S8: D=13 @18 probe, standard order, axisF+inverted, 50M cap — the
-//       18 lives here at 43.3M nodes.
 // (S7/S6, the @16 probes, were removed in 2AA-1: on 6 random 10-cube
 //  sets they hit 0 cubes while burning ~1.09B nodes combined — the
-//  @16 leaf is too rare on random cubes to pay for. S8 is the only
-//  pass-2 stage that hits random cubes.)
-// Expected pass-2 cost ~90M nodes on random sets.
+//  @16 leaf is too rare on random cubes to pay for. S8 was removed in
+//  2AB-1: dropping it gains +3.5k/set on random sets, its nodes feed
+//  the sandwich instead.)
+// Expected pass-2 cost ~15M nodes on random sets.
 function probeStage(D, TARGET, order, r, inv, cap) {
   for (const id of cubeIds) {
     const best = solutions.get(id);
@@ -908,13 +915,11 @@ function probeStage(D, TARGET, order, r, inv, cap) {
   }
 }
 probeStage(14, 18, ORDER_M051432, 0, 1, 5000000);
-probeStage(13, 18, ORDER_STD, 2, 1, 50000000);
+// (S8 removed in 2AB-1: ablation shows dropping it GAINS +3.5k/set on
+// random sets and saves ~3 s wall — its nodes feed the sandwich.)
 // Sandwich phase (ours): for cubes still at 18+, search inverse-tail
 // sandwiches for a shorter solution. Runs after pass 2, so it only spends
-// nodes on cubes the chassis could not improve further. In the practice
-// set this is i008 and i009 (both 18): the sandwich finds i008 @17 at
-// runtime (its winning pair is probed early, ~2M nodes in) and spends
-// its full 20M pool on i009 without finding @17 there.
+// nodes on cubes the chassis could not improve further.
 for (const id of cubeIds) {
   const best = solutions.get(id);
   if (best && best.length >= 18 && nodesSpent < NODES_SANDWICH_TOTAL) {
